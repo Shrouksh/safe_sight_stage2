@@ -1,0 +1,8 @@
+{
+  "_note": "Per-class confidence thresholds for /api/detect. Derived 2026-11-27 from P/R sweeps on own val + independent real-world sets (see D:/dataset_competetion/diagnostics/threshold_sweep.txt). Only classes with a consistent gain differ from the default. SAFESIGHT_CONF overrides 'default'; SAFESIGHT_CLASS_CONF points to another file. Re-derive after every retrain.",
+  "default": 0.4,
+  "classes": {
+    "person": 0.25,
+    "helmet": 0.3
+  }
+}

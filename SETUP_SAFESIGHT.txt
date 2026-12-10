@@ -1,0 +1,79 @@
+SAFESIGHT LOCAL SETUP - WINDOWS
+================================
+
+GET THE CODE
+------------
+  git clone <this repository URL> ai_safesight
+  cd ai_safesight
+
+The model is already included at models\best.pt.
+All commands below are run from the repository folder.
+
+CAMERA PASSWORD
+---------------
+1) In the repository folder, copy camera.local.example.json.
+2) Rename the copy to camera.local.json.
+3) Edit camera.local.json and replace the placeholder with the Hikvision password.
+4) Never send this file to anyone or upload it to GitHub. It is already ignored by .gitignore.
+
+PYTHON ENVIRONMENT
+------------------
+Use Python 3.12 (64-bit) for this setup. Open PowerShell in the repository folder:
+
+  py -3.12 -m venv .venv
+  .\.venv\Scripts\Activate.ps1
+  python -m pip install --upgrade pip
+
+Install PyTorch with a CUDA build compatible with the NVIDIA driver. Since the previously
+reported driver capability on this PC was CUDA 12.0, start with the CUDA 11.8 wheel build:
+
+  pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
+
+Before installing, run `nvidia-smi` and check the reported CUDA Version / driver. If the
+cu118 index has no compatible wheel for the selected Python version, choose a PyTorch CUDA
+build supported by that driver. Do not install a CPU-only build if you expect GPU inference.
+
+Then install the project dependencies:
+
+  pip install -r api\requirements.txt
+
+Verify GPU and imports:
+
+  python -c "import torch, cv2, ultralytics, fastapi; print('Torch:',torch.__version__); print('CUDA:',torch.cuda.is_available()); print('GPU:',torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'); print('OpenCV:',cv2.__version__)"
+
+If CUDA is False, the camera pipeline may run on CPU and will likely be slower.
+
+RUN WITHOUT A CAMERA (dashboard / Flutter work)
+------------------------------------------------
+Double-click run_api.bat, open http://127.0.0.1:8000/, then in another terminal:
+  .\.venv\Scripts\Activate.ps1
+  python tools\fake_pipeline.py
+
+RUN WITH THE SITE CAMERA
+------------------------
+Double-click start_safesight.bat.
+- It starts the FastAPI backend in a separate terminal window.
+- It waits for /api/health, opens the dashboard at http://127.0.0.1:8000/,
+  then starts the Hikvision + YOLO pipeline (camera_yolo.py + dashboard_link.py).
+- Press Q in the camera preview or Ctrl+C in the camera terminal to stop the pipeline.
+- Close the SafeSight API terminal to stop the backend.
+
+MODEL
+-----
+The supplied checkpoint is placed at models\best.pt. The pipeline will check that it
+contains at least the `person` and `no_helmet` class names. It reports live violations
+for no_helmet, no_vest and their combined event according to the current pipeline code.
+The current pipeline does not generate chain_open/chain_closed alerts.
+
+NOTES
+-----
+- Local-only configuration: API binds to 127.0.0.1 and ingest is accepted from localhost.
+- SAFESIGHT_DETECT=0 prevents the API from loading a second YOLO model; YOLO runs in
+  camera_yolo.py. Consequently, the dashboard's manual /api/detect image
+  upload feature is disabled in this launch mode.
+- SAFESIGHT_TRANSLATE=0 avoids loading translation transformer models alongside YOLO.
+  Uncached Arabic translations may remain in English in this initial camera test.
+- Recordings are saved under E:\TITAN_Recordings.
+- Demo login accounts are listed in api\seed_users.example.json. They are for local
+  testing only; change passwords before any shared or deployed use.
+- The first launch may initialize the local SQLite database and may take longer.

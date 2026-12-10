@@ -1,0 +1,223 @@
+"""
+TITAN camera -> SafeSight dashboard API (api/ in this repo).
+
+camera_yolo.py calls DashboardLink.update(result, frame) after every YOLO frame.
+This module decides when a person is in violation and sends it to the dashboard API:
+
+  POST /api/ingest/tracks  every 3 s: person track ids in view (people count, camera online)
+  POST /api/ingest/events  state "start" when a tracked person shows no_helmet / no_vest
+                           in 6 of the last 10 frames (with a snapshot),
+                           state "end" after 5 s without it
+
+All HTTP calls run in a background thread, so a slow or stopped dashboard never
+slows the camera. If the dashboard is not running, the camera keeps working and
+prints a warning.
+"""
+import base64
+import json
+import os
+import queue
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+
+import cv2
+
+DASHBOARD_DIR = Path(os.environ.get("SAFESIGHT_DIR", Path(__file__).resolve().parent))
+API_URL = os.environ.get("SAFESIGHT_API", "http://127.0.0.1:8000")
+CAMERA_ID = os.environ.get("SAFESIGHT_CAMERA_ID", "cam1")
+
+VIOLATION_CLASSES = ("no_helmet", "no_vest")
+WINDOW = 10          # frames of history per person
+START_HITS = 6       # violation in >= 6 of the last 10 frames -> event start
+END_AFTER = 5.0      # seconds without the violation -> event end
+TRACKS_EVERY = 3.0   # seconds between /ingest/tracks posts
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_thresholds():
+    """Same per-class thresholds the dashboard uses (api/class_conf.json)."""
+    f = DASHBOARD_DIR / "api" / "class_conf.json"
+    cc = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+    return float(cc.get("default", 0.4)), {k: float(v) for k, v in cc.get("classes", {}).items()}
+
+
+def assign(box, persons):
+    """Track id of the smallest person box that contains the centre of the violation box."""
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    best = None
+    for tid, (x1, y1, x2, y2) in persons.items():
+        pad = 0.1 * (x2 - x1)
+        if x1 - pad <= cx <= x2 + pad and y1 - pad <= cy <= y2:
+            area = (x2 - x1) * (y2 - y1)
+            if best is None or area < best[1]:
+                best = (tid, area)
+    return best[0] if best else None
+
+
+def event_name(missing):
+    if set(missing) == {"no_helmet", "no_vest"}:
+        return "no_helmet_no_vest"
+    return next(iter(missing))
+
+
+def snapshot_b64(frame, box):
+    img = frame.copy()
+    x1, y1, x2, y2 = map(int, box)
+    cv2.rectangle(img, (x1, y1), (x2, y2), (38, 38, 220), 4)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    return base64.b64encode(buf.tobytes()).decode() if ok else None
+
+
+class DashboardLink:
+
+    def __init__(self, names, api_url=API_URL, camera_id=CAMERA_ID):
+        self.names = names
+        self.api = api_url.rstrip("/")
+        self.camera_id = camera_id
+        self.key = os.environ.get("SAFESIGHT_INGEST_KEY", "")
+        self.default_conf, self.class_conf = load_thresholds()
+
+        self.history = {}       # track id -> deque of sets of violation classes per frame
+        self.last_seen = {}     # track id -> time last seen
+        self.open_events = {}   # track id -> {"event_id", "violation", "last_hit"}
+        self.next_tracks = 0.0
+        self.people = 0
+        self.sent_events = 0
+
+        self.queue = queue.Queue(maxsize=200)
+        self.online = None      # None = unknown, True / False after first call
+        self.running = True
+        self.thread = threading.Thread(target=self._sender, daemon=True)
+        self.thread.start()
+
+        print(f"[DASHBOARD] Sending to {self.api} as {self.camera_id} | "
+              f"thresholds: default {self.default_conf}, per class {self.class_conf}")
+
+    # ---------------- HTTP (background thread) ----------------
+
+    def _post(self, path, body):
+        headers = {"Content-Type": "application/json"}
+        if self.key:
+            headers["X-API-Key"] = self.key
+        req = urllib.request.Request(self.api + path, json.dumps(body).encode(), headers)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                if self.online is not True:
+                    print("[DASHBOARD] Connected.")
+                self.online = True
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            self.online = True
+            print(f"[DASHBOARD] {path} -> {e.code} {e.read()[:200]!r}")
+        except OSError as e:
+            if self.online is not False:
+                print(f"[DASHBOARD] Not reachable at {self.api} ({e}). "
+                      "Is the dashboard running? Camera keeps working.")
+            self.online = False
+        return None
+
+    def _sender(self):
+        while self.running or not self.queue.empty():
+            try:
+                path, body = self.queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            self._post(path, body)
+
+    def _send(self, path, body):
+        try:
+            self.queue.put_nowait((path, body))
+        except queue.Full:
+            pass  # dashboard down for a long time: drop instead of using memory
+
+    # ---------------- per-frame logic ----------------
+
+    def update(self, result, frame):
+        """result = model.track(...)[0], frame = the frame YOLO saw (BGR)."""
+        now = time.time()
+        persons, violations = {}, []
+        boxes = result.boxes
+
+        if boxes is not None:
+            for i in range(len(boxes)):
+                label = self.names[int(boxes.cls[i])]
+                conf = float(boxes.conf[i])
+                if conf < self.class_conf.get(label, self.default_conf):
+                    continue
+                xyxy = boxes.xyxy[i].tolist()
+                if label == "person" and boxes.id is not None:
+                    persons[int(boxes.id[i])] = xyxy
+                elif label in VIOLATION_CLASSES:
+                    violations.append((label, conf, xyxy))
+
+        self.people = len(persons)
+
+        seen_now = {tid: set() for tid in persons}
+        best = {}
+        for label, conf, box in violations:
+            tid = assign(box, persons)
+            if tid is None:
+                continue  # a violation must belong to a tracked person
+            seen_now[tid].add(label)
+            if conf > best.get(tid, (0,))[0]:
+                best[tid] = (conf, persons[tid])
+
+        for tid, labels in seen_now.items():
+            self.history.setdefault(tid, deque(maxlen=WINDOW)).append(labels)
+            self.last_seen[tid] = now
+
+        for tid in seen_now:
+            h = self.history[tid]
+            missing = {v for v in VIOLATION_CLASSES if sum(v in s for s in h) >= START_HITS}
+            ev = self.open_events.get(tid)
+            if missing and ev is None:
+                conf, box = best.get(tid, (0.5, persons[tid]))
+                name = event_name(missing)
+                event_id = str(uuid.uuid4())
+                self._send("/api/ingest/events", {
+                    "event_id": event_id, "camera_id": self.camera_id, "track_id": tid,
+                    "violation": name, "state": "start", "ts": now_iso(),
+                    "confidence": round(conf, 2), "bbox": [round(x, 1) for x in box],
+                    "snapshot_jpeg_base64": snapshot_b64(frame, box)})
+                self.open_events[tid] = {"event_id": event_id, "violation": name, "last_hit": now}
+                self.sent_events += 1
+                print(f"[VIOLATION] {name} | person {tid} | {conf:.2f} -> dashboard")
+            elif ev is not None and seen_now[tid]:
+                ev["last_hit"] = now
+
+        for tid in list(self.open_events):
+            ev = self.open_events[tid]
+            if now - ev["last_hit"] >= END_AFTER:
+                self._end(tid, ev)
+                del self.open_events[tid]
+
+        for tid in [t for t, s in self.last_seen.items() if now - s > 30 and t not in self.open_events]:
+            self.history.pop(tid, None)
+            self.last_seen.pop(tid, None)
+
+        if now >= self.next_tracks:
+            self._send("/api/ingest/tracks", {"camera_id": self.camera_id, "ts": now_iso(),
+                                              "track_ids": sorted(persons)})
+            self.next_tracks = now + TRACKS_EVERY
+
+    def _end(self, tid, ev):
+        self._send("/api/ingest/events", {
+            "event_id": ev["event_id"], "camera_id": self.camera_id, "track_id": tid,
+            "violation": ev["violation"], "state": "end", "ts": now_iso()})
+        print(f"[VIOLATION] ended {ev['violation']} | person {tid}")
+
+    def stop(self):
+        for tid, ev in self.open_events.items():
+            self._end(tid, ev)
+        self.open_events.clear()
+        self.running = False
+        self.thread.join(timeout=10)

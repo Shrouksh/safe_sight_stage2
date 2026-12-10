@@ -1,0 +1,26 @@
+[
+  {
+    "email": "ziad@safesight.test",
+    "password": "ziad2026",
+    "name": "Ziad",
+    "role": "project_manager"
+  },
+  {
+    "email": "anna@safesight.test",
+    "password": "anna2026",
+    "name": "Anna HSE",
+    "role": "hse"
+  },
+  {
+    "email": "supervisor@safesight.test",
+    "password": "george2026",
+    "name": "George",
+    "role": "site_engineer"
+  },
+  {
+    "email": "hr@safesight.test",
+    "password": "omar2026",
+    "name": "Omar HR",
+    "role": "hr_manager"
+  }
+]

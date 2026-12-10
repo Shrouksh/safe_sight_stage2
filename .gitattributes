@@ -1,0 +1,9 @@
+# No Git LFS in this repo: the dataset lives in the dataset repository, and videos are never committed.
+* text=auto
+*.jpg binary
+*.png binary
+*.pt binary
+*.pbix binary
+*.xlsx binary
+*.txt text eol=lf
+*.bat text eol=crlf
