@@ -586,6 +586,7 @@
 
       let newAlertIds = new Set();
       let latestAlerts = [];
+      const liveAlerts = new Map(); // alert_id -> alert shown from the WebSocket, until GET /alerts returns it
       let cameraList = [];
       let selectedCamera = null;
       let liveSnapshot = null;
@@ -752,7 +753,12 @@
             renderCameras();
           }
           if (hasPermission("view_alerts")) {
-            latestAlerts = await getAlerts();
+            const fetched = await getAlerts();
+            // Keep live alerts this (possibly older) response does not have yet, so they don't disappear.
+            liveAlerts.forEach(function (a, id) {
+              if (fetched.some(function (f) { return f.alert_id === id; })) liveAlerts.delete(id);
+            });
+            latestAlerts = Array.from(liveAlerts.values()).concat(fetched).slice(0, 50);
             renderAlertCards();
             renderAlertTable();
             renderLive();
@@ -761,6 +767,28 @@
           if (e.status === 401) return logout();
           status.textContent = t("apiError");
         }
+      }
+
+      // Show a live violation (or its end) at once from the WebSocket message itself, without waiting for
+      // refreshAll(): the message already carries what the alert cards, table and live frame need.
+      // refreshAll() still runs afterwards (throttled) to update KPIs, charts and reports.
+      function showLiveMessage(msg) {
+        if (!hasPermission("view_alerts")) return;
+        if (msg.type === "violation") {
+          if (latestAlerts.some(function (a) { return a.alert_id === msg.alert_id; })) return;
+          const alert = Object.assign({ acknowledged: false, end_ts: null }, msg);
+          liveAlerts.set(msg.alert_id, alert);
+          latestAlerts = [alert].concat(latestAlerts).slice(0, 50);
+        } else if (msg.type === "event_end") {
+          const a = latestAlerts.find(function (x) { return x.event_id === msg.event_id; });
+          if (!a || a.end_ts) return;
+          a.end_ts = msg.ts;
+        } else {
+          return;
+        }
+        renderAlertCards();
+        renderAlertTable();
+        renderLive();
       }
 
       // One refresh at a time: live events (WebSocket) can arrive many times per second while the camera runs.
@@ -817,6 +845,7 @@
       if (hasPermission("view_alerts")) {
         connectAlerts(function (msg) {
           if (msg.type === "violation") newAlertIds.add(msg.alert_id);
+          showLiveMessage(msg);
           refreshAll();
           setTimeout(function () {
             newAlertIds = new Set();
